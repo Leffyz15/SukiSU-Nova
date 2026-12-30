@@ -1,0 +1,78 @@
+name: Manager arm64-v8a (UAPI 7)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: "30.0.16248370"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # version code comes from the commit count
+
+      - name: Check UAPI version
+        run: grep -q 'KERNEL_SU_UAPI_VERSION = 7;' uapi/supercall.h
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Build ksud (aarch64)
+        run: |
+          rustup target add aarch64-linux-android
+          source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
+          cargo build --release --target aarch64-linux-android \
+            --manifest-path userspace/ksud/Cargo.toml
+          mkdir -p manager/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/ksud \
+            manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+
+      - name: Signing key
+        working-directory: manager
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE" || { echo "Add the KEYSTORE secret first"; exit 1; }
+          echo "$KEYSTORE" | base64 -d > key.jks
+          {
+            echo
+            echo "KEYSTORE_FILE=key.jks"
+            echo "KEYSTORE_PASSWORD=$STORE_PASS"
+            echo "KEY_ALIAS=$ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASS"
+          } >> gradle.properties
+          keytool -exportcert -keystore key.jks -storepass "$STORE_PASS" \
+            -alias "$ALIAS" -file cert.der
+          {
+            echo "KSU_PACKAGE_NAME=com.sukisu.nova"
+            printf 'KSU_EXPECTED_SIZE=0x%04x\n' "$(stat -c%s cert.der)"
+            echo "KSU_EXPECTED_HASH=$(sha256sum cert.der | cut -d' ' -f1)"
+          } | tee kernel-signature.txt
+
+      - name: Build APK (arm64-v8a only)
+        working-directory: manager
+        run: |
+          sed -i 's/abiFilters += listOf(.*)/abiFilters += listOf("arm64-v8a")/' app/build.gradle.kts
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SukiSU-manager-arm64-v8a
+          path: |
+            manager/app/build/outputs/apk/release/*.apk
+            manager/kernel-signature.txt
+          if-no-files-found: error
