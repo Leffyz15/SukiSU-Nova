@@ -4,7 +4,49 @@ on:
   workflow_dispatch:
 
 jobs:
+  lkm:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android14-6.1-20260828
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build android14-6.1 module trusting your key
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -e
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "$KEYSTORE" | base64 -d > /tmp/key.jks
+          # keytool may be missing in the kernel build image
+          command -v keytool >/dev/null || { apt-get update && apt-get install -y default-jre-headless; }
+          keytool -exportcert -keystore /tmp/key.jks -storepass "$STORE_PASS" \
+            -alias "$ALIAS" -file /tmp/cert.der
+          SIZE=$(printf '0x%04x' "$(stat -c%s /tmp/cert.der)")
+          HASH=$(sha256sum /tmp/cert.der | cut -d' ' -f1)
+          VERSION=$((30996 + $(git rev-list --count HEAD)))
+          cd kernel
+          make CONFIG_KSU=m CONFIG_KPM=y CC=clang \
+            KSU_PACKAGE_NAME=com.sukisu.nova \
+            KSU_EXPECTED_SIZE="$SIZE" KSU_EXPECTED_HASH="$HASH" \
+            KSU_VERSION="$VERSION"
+          llvm-strip -d kernelsu.ko
+          cp kernelsu.ko ../android14-6.1_kernelsu.ko
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lkm
+          path: android14-6.1_kernelsu.ko
+          if-no-files-found: error
+
   build:
+    needs: lkm
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: "30.0.16248370"
@@ -26,6 +68,20 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lkm
+          path: userspace/ksud/bin/aarch64
+
+      - name: Build ksuinit
+        run: |
+          rustup target add aarch64-linux-android
+          source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
+          BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-aarch64-android.a"
+          RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS" \
+            cargo build --package ksuinit --target aarch64-linux-android --release
+          cp target/aarch64-linux-android/release/ksuinit userspace/ksud/bin/aarch64/
 
       - name: Build ksud (aarch64)
         run: |
